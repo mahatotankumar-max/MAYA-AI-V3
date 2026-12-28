@@ -45,6 +45,7 @@ import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -66,6 +67,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,9 +79,15 @@ import com.maya.ai.assistant.EncryptedConversationMemory
 import com.maya.ai.assistant.MemoryLoadResult
 import com.maya.ai.assistant.MemoryWriteResult
 import com.maya.ai.assistant.OfflineAssistantProvider
+import com.maya.ai.assistant.ProviderConfigSaveResult
+import com.maya.ai.assistant.ProviderId
+import com.maya.ai.assistant.ProviderManager
+import com.maya.ai.assistant.ProviderResult
+import com.maya.ai.assistant.ProviderSettingsStore
 
 private const val PREFERENCES_NAME = "maya_preferences"
 private const val PREFERRED_NAME_KEY = "preferred_name"
+private const val MAX_CONVERSATION_MESSAGES = 100
 
 private val DeepBackground = Color(0xFF090817)
 private val Panel = Color(0xFF151329)
@@ -88,13 +97,22 @@ private val SoftPurple = Color(0xFFB79CFF)
 private val MutedText = Color(0xFFA8A5C3)
 
 class MainActivity : ComponentActivity() {
+    private lateinit var providerManager: ProviderManager
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val preferences = getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
         val conversationMemory = EncryptedConversationMemory(applicationContext)
+        val providerSettings = ProviderSettingsStore(applicationContext)
+        providerManager = ProviderManager(providerSettings)
         setContent {
-            MayaApp(preferences, conversationMemory)
+            MayaApp(preferences, conversationMemory, providerSettings, providerManager)
         }
+    }
+
+    override fun onDestroy() {
+        providerManager.close()
+        super.onDestroy()
     }
 }
 
@@ -102,6 +120,8 @@ class MainActivity : ComponentActivity() {
 private fun MayaApp(
     preferences: SharedPreferences,
     conversationMemory: ConversationMemory,
+    providerSettings: ProviderSettingsStore,
+    providerManager: ProviderManager,
 ) {
     var savedName by remember {
         mutableStateOf(preferences.getString(PREFERRED_NAME_KEY, "").orEmpty())
@@ -119,7 +139,27 @@ private fun MayaApp(
     }
     var nameSaved by remember { mutableStateOf(false) }
     var showClearMemoryDialog by remember { mutableStateOf(false) }
+    var selectedProvider by remember { mutableStateOf(providerSettings.selectedProvider()) }
+    var providerKeyPresent by remember {
+        mutableStateOf(providerSettings.configuration(selectedProvider).hasApiKey)
+    }
+    var providerNotice by remember { mutableStateOf("") }
+    var requestPending by remember { mutableStateOf(false) }
+    var modelDraft by remember(selectedProvider) {
+        mutableStateOf(providerSettings.configuration(selectedProvider).model)
+    }
+    var endpointDraft by remember(selectedProvider) {
+        mutableStateOf(providerSettings.configuration(selectedProvider).customEndpoint)
+    }
+    var apiKeyDraft by remember(selectedProvider) { mutableStateOf("") }
     val offlineAssistant = remember { OfflineAssistantProvider() }
+
+    fun persistConversation(updatedMessages: List<ConversationMessage>) {
+        memoryNotice = when (val result = conversationMemory.save(updatedMessages)) {
+            MemoryWriteResult.Saved -> ""
+            is MemoryWriteResult.Failed -> result.reason
+        }
+    }
 
     MaterialTheme(colorScheme = mayaColorScheme()) {
         Box(
@@ -154,6 +194,53 @@ private fun MayaApp(
                         name = nameDraft,
                         nameSaved = nameSaved,
                         memoryNotice = memoryNotice,
+                        selectedProvider = selectedProvider,
+                        model = modelDraft,
+                        endpoint = endpointDraft,
+                        apiKey = apiKeyDraft,
+                        hasStoredApiKey = providerKeyPresent,
+                        providerNotice = providerNotice,
+                        onSelectProvider = { provider ->
+                            if (providerSettings.selectProvider(provider)) {
+                                selectedProvider = provider
+                                providerKeyPresent = providerSettings.configuration(provider).hasApiKey
+                                providerNotice = ""
+                            } else {
+                                providerNotice = "Provider selection could not be saved."
+                            }
+                        },
+                        onModelChange = { modelDraft = it },
+                        onEndpointChange = { endpointDraft = it },
+                        onApiKeyChange = { apiKeyDraft = it },
+                        onSaveProvider = {
+                            when (val result = providerSettings.save(
+                                selectedProvider,
+                                modelDraft,
+                                endpointDraft,
+                                apiKeyDraft,
+                            )) {
+                                ProviderConfigSaveResult.Saved -> {
+                                    providerKeyPresent =
+                                        providerSettings.configuration(selectedProvider).hasApiKey
+                                    apiKeyDraft = ""
+                                    providerNotice = if (providerKeyPresent) {
+                                        "Settings saved. The API key is encrypted locally; connection is not confirmed until a successful response."
+                                    } else {
+                                        "Model and endpoint saved. Add an API key before sending requests."
+                                    }
+                                }
+                                is ProviderConfigSaveResult.Failed -> providerNotice = result.message
+                            }
+                        },
+                        onClearProviderKey = {
+                            if (providerSettings.clearApiKey(selectedProvider)) {
+                                providerKeyPresent = false
+                                apiKeyDraft = ""
+                                providerNotice = "Stored API key removed."
+                            } else {
+                                providerNotice = "Stored API key could not be removed."
+                            }
+                        },
                         onNameChange = {
                             nameDraft = it
                             nameSaved = false
@@ -193,7 +280,31 @@ private fun MayaApp(
                             },
                         )
                         Spacer(Modifier.height(12.dp))
-                        FeatureStatus(feature = activeFeature)
+                        FeatureStatus(feature = activeFeature, provider = selectedProvider)
+                        if (providerNotice.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = providerNotice,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.White.copy(alpha = 0.045f))
+                                    .padding(horizontal = 13.dp, vertical = 10.dp),
+                                color = if (providerNotice.startsWith("Received a successful response")) NeonBlue else MutedText,
+                                fontSize = 11.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                        if (requestPending) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Waiting for ${selectedProvider.displayName} over HTTPS…",
+                                modifier = Modifier.fillMaxWidth(),
+                                color = NeonBlue,
+                                fontSize = 11.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                         if (memoryNotice.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
                             Text(
@@ -219,23 +330,43 @@ private fun MayaApp(
                     }
                     ChatComposer(
                         message = draftMessage,
+                        isSending = requestPending,
                         onMessageChange = { draftMessage = it },
                         onSend = {
                             val text = draftMessage.trim()
-                            if (text.isNotEmpty()) {
-                                messages = (messages + listOf(
-                                    ConversationMessage(ConversationRole.USER, text),
-                                    ConversationMessage(
-                                        ConversationRole.ASSISTANT,
-                                        offlineAssistant.reply(text, savedName),
-                                    ),
-                                )).takeLast(100)
-                                memoryNotice = when (val result = conversationMemory.save(messages)) {
-                                    MemoryWriteResult.Saved -> ""
-                                    is MemoryWriteResult.Failed -> result.reason
-                                }
+                            if (text.isNotEmpty() && !requestPending) {
+                                val updatedMessages = (messages + ConversationMessage(ConversationRole.USER, text))
+                                    .takeLast(MAX_CONVERSATION_MESSAGES)
+                                messages = updatedMessages
+                                persistConversation(updatedMessages)
                                 draftMessage = ""
                                 activeFeature = "Chat"
+                                if (selectedProvider == ProviderId.OFFLINE) {
+                                    messages = (updatedMessages + ConversationMessage(
+                                        ConversationRole.ASSISTANT,
+                                        offlineAssistant.reply(text, savedName),
+                                    )).takeLast(MAX_CONVERSATION_MESSAGES)
+                                    persistConversation(messages)
+                                } else {
+                                    requestPending = true
+                                    providerNotice = ""
+                                    providerManager.completeAsync(selectedProvider, updatedMessages) { result ->
+                                        if (isFinishing || isDestroyed) return@completeAsync
+                                        requestPending = false
+                                        when (result) {
+                                            is ProviderResult.Success -> {
+                                                messages = (messages + ConversationMessage(
+                                                    ConversationRole.ASSISTANT,
+                                                    result.text,
+                                                )).takeLast(MAX_CONVERSATION_MESSAGES)
+                                                persistConversation(messages)
+                                                providerNotice =
+                                                    "Received a successful response from ${result.provider.displayName}."
+                                            }
+                                            is ProviderResult.Failure -> providerNotice = result.message
+                                        }
+                                    }
+                                }
                             }
                         },
                     )
@@ -600,13 +731,18 @@ private fun FeatureButton(
 }
 
 @Composable
-private fun FeatureStatus(feature: String) {
+private fun FeatureStatus(feature: String, provider: ProviderId) {
     val description = when (feature) {
         "Voice" -> "Voice is a visual preview. The microphone is not active."
         "Memory" -> "Conversation history is stored encrypted on this device and can be cleared in Settings."
         "Vision" -> "Vision is a placeholder. The camera is not active."
         "Search" -> "Search is a visual preview; no web search is connected."
-        else -> "Offline basic replies are local and scripted; no AI service is connected."
+        "Chat" -> if (provider == ProviderId.OFFLINE) {
+            "Offline basic replies are local and scripted; no AI service is connected."
+        } else {
+            "Selected provider: ${provider.displayName}. Connectivity is confirmed only after a successful response."
+        }
+        else -> "Choose and configure a provider in Settings."
     }
     Text(
         text = description,
@@ -643,6 +779,7 @@ private fun ChatBubble(message: ConversationMessage) {
 @Composable
 private fun ChatComposer(
     message: String,
+    isSending: Boolean,
     onMessageChange: (String) -> Unit,
     onSend: () -> Unit,
 ) {
@@ -666,10 +803,11 @@ private fun ChatComposer(
         )
         Button(
             onClick = onSend,
+            enabled = !isSending,
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = NeonBlue, contentColor = Color(0xFF07111A)),
         ) {
-            Text("SEND", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp)
+            Text(if (isSending) "WAIT" else "SEND", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp)
         }
     }
 }
@@ -680,9 +818,21 @@ private fun SettingsScreen(
     name: String,
     nameSaved: Boolean,
     memoryNotice: String,
+    selectedProvider: ProviderId,
+    model: String,
+    endpoint: String,
+    apiKey: String,
+    hasStoredApiKey: Boolean,
+    providerNotice: String,
     onNameChange: (String) -> Unit,
     onSave: () -> Unit,
     onClearMemory: () -> Unit,
+    onSelectProvider: (ProviderId) -> Unit,
+    onModelChange: (String) -> Unit,
+    onEndpointChange: (String) -> Unit,
+    onApiKeyChange: (String) -> Unit,
+    onSaveProvider: () -> Unit,
+    onClearProviderKey: () -> Unit,
 ) {
     Column(
         modifier = modifier
@@ -717,6 +867,102 @@ private fun SettingsScreen(
         if (nameSaved) {
             Text("Saved on this device.", color = NeonBlue, fontSize = 12.sp)
         }
+        Spacer(Modifier.height(4.dp))
+        Text("AI provider", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            "Choose Offline, Gemini, OpenAI ChatGPT, DeepSeek or Groq.",
+            color = MutedText,
+            fontSize = 12.sp,
+        )
+        ProviderId.entries.forEach { provider ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (selectedProvider == provider) PanelRaised else Color.Transparent)
+                    .clickable { onSelectProvider(provider) }
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(
+                    selected = selectedProvider == provider,
+                    onClick = { onSelectProvider(provider) },
+                )
+                Text(provider.displayName, color = Color.White, fontSize = 14.sp)
+            }
+        }
+        if (selectedProvider != ProviderId.OFFLINE) {
+            Text(
+                "Provider credentials are encrypted with Android Keystore. Chat content is sent to the selected provider over HTTPS.",
+                color = MutedText,
+                fontSize = 12.sp,
+            )
+            OutlinedTextField(
+                value = model,
+                onValueChange = onModelChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Model name") },
+                placeholder = { Text(selectedProvider.defaultModel) },
+                singleLine = true,
+                shape = RoundedCornerShape(18.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
+            )
+            OutlinedTextField(
+                value = endpoint,
+                onValueChange = onEndpointChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Custom HTTPS endpoint (optional)") },
+                placeholder = { Text(selectedProvider.defaultEndpoint) },
+                singleLine = true,
+                shape = RoundedCornerShape(18.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+            )
+            if (selectedProvider == ProviderId.GEMINI) {
+                Text(
+                    "For a custom Gemini endpoint, include {model} in the URL or enter the full generateContent URL.",
+                    color = MutedText,
+                    fontSize = 11.sp,
+                )
+            }
+            OutlinedTextField(
+                value = apiKey,
+                onValueChange = onApiKeyChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Provider API key") },
+                placeholder = { Text(if (hasStoredApiKey) "Saved securely; leave blank to keep it" else "Enter API key") },
+                singleLine = true,
+                shape = RoundedCornerShape(18.dp),
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            )
+            if (hasStoredApiKey) {
+                TextButton(onClick = onClearProviderKey) {
+                    Text("REMOVE STORED API KEY", color = Color(0xFFFF8FA3), fontSize = 11.sp)
+                }
+            }
+            Button(
+                onClick = onSaveProvider,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = NeonBlue, contentColor = Color(0xFF07111A)),
+            ) {
+                Text("SAVE PROVIDER SETTINGS", fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp)
+            }
+            Text(
+                "Saving settings does not connect the provider. A successful response is required to confirm connectivity.",
+                color = MutedText,
+                fontSize = 11.sp,
+            )
+        } else {
+            Text(
+                "Offline mode uses local scripted replies and does not send chat messages over the network.",
+                color = MutedText,
+                fontSize = 12.sp,
+            )
+        }
+        if (providerNotice.isNotEmpty()) {
+            Text(providerNotice, color = MutedText, fontSize = 12.sp)
+        }
         Text(
             "Conversation memory is encrypted locally with Android Keystore.",
             color = MutedText,
@@ -734,7 +980,7 @@ private fun SettingsScreen(
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            "Assistant, voice, vision and search services are not connected in this preview.",
+            "Voice output, camera, web search and phone actions are not connected in this preview.",
             color = MutedText,
             fontSize = 12.sp,
         )

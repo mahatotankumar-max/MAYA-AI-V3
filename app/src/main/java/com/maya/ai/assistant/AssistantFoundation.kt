@@ -1,13 +1,5 @@
 package com.maya.ai.assistant
 
-enum class ModelProvider {
-    GEMINI,
-    CHATGPT,
-    DEEPSEEK,
-    GROQ,
-    OFFLINE,
-}
-
 enum class ConversationRole {
     USER,
     ASSISTANT,
@@ -33,10 +25,11 @@ enum class PhoneAction {
 }
 
 interface RemoteAssistantGateway {
-    suspend fun complete(
-        provider: ModelProvider,
+    fun completeAsync(
+        provider: ProviderId,
         conversation: List<ConversationMessage>,
-    ): String
+        onResult: (ProviderResult) -> Unit,
+    )
 }
 
 interface HindiSpeechOutput {
