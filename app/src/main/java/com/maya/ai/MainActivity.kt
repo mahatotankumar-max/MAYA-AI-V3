@@ -1,9 +1,17 @@
 package com.maya.ai
 
+import android.Manifest
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -46,15 +54,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -84,9 +95,14 @@ import com.maya.ai.assistant.ProviderId
 import com.maya.ai.assistant.ProviderManager
 import com.maya.ai.assistant.ProviderResult
 import com.maya.ai.assistant.ProviderSettingsStore
+import com.maya.ai.voice.NativeVoiceEngine
+import com.maya.ai.voice.VoiceEngineListener
+import com.maya.ai.voice.VoiceEngineState
+import com.maya.ai.voice.VoiceEngineStatus
 
 private const val PREFERENCES_NAME = "maya_preferences"
 private const val PREFERRED_NAME_KEY = "preferred_name"
+private const val VOICE_ENABLED_KEY = "voice_enabled"
 private const val MAX_CONVERSATION_MESSAGES = 100
 
 private val DeepBackground = Color(0xFF090817)
@@ -98,6 +114,9 @@ private val MutedText = Color(0xFFA8A5C3)
 
 class MainActivity : ComponentActivity() {
     private lateinit var providerManager: ProviderManager
+    private lateinit var voiceEngine: NativeVoiceEngine
+    var isVoiceLifecycleActive = false
+        private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -105,13 +124,26 @@ class MainActivity : ComponentActivity() {
         val conversationMemory = EncryptedConversationMemory(applicationContext)
         val providerSettings = ProviderSettingsStore(applicationContext)
         providerManager = ProviderManager(providerSettings)
+        voiceEngine = NativeVoiceEngine(applicationContext)
         setContent {
-            MayaApp(preferences, conversationMemory, providerSettings, providerManager)
+            MayaApp(preferences, conversationMemory, providerSettings, providerManager, voiceEngine)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isVoiceLifecycleActive = true
+    }
+
+    override fun onPause() {
+        isVoiceLifecycleActive = false
+        voiceEngine.stop()
+        super.onPause()
     }
 
     override fun onDestroy() {
         providerManager.close()
+        voiceEngine.close()
         super.onDestroy()
     }
 }
@@ -122,10 +154,18 @@ private fun MayaApp(
     conversationMemory: ConversationMemory,
     providerSettings: ProviderSettingsStore,
     providerManager: ProviderManager,
+    voiceEngine: NativeVoiceEngine,
 ) {
+    val context = LocalContext.current
     var savedName by remember {
         mutableStateOf(preferences.getString(PREFERRED_NAME_KEY, "").orEmpty())
     }
+    var voiceEnabled by remember {
+        mutableStateOf(preferences.getBoolean(VOICE_ENABLED_KEY, false))
+    }
+    var voiceStatus by remember { mutableStateOf(VoiceEngineStatus()) }
+    var showMicrophoneDisclosure by remember { mutableStateOf(false) }
+    var microphonePermissionDenied by remember { mutableStateOf(false) }
     var nameDraft by remember { mutableStateOf(savedName) }
     var isSettingsOpen by remember { mutableStateOf(false) }
     var activeFeature by remember { mutableStateOf("Chat") }
@@ -145,6 +185,7 @@ private fun MayaApp(
     }
     var providerNotice by remember { mutableStateOf("") }
     var requestPending by remember { mutableStateOf(false) }
+    var suppressNextVoiceResponse by remember { mutableStateOf(false) }
     var modelDraft by remember(selectedProvider) {
         mutableStateOf(providerSettings.configuration(selectedProvider).model)
     }
@@ -158,6 +199,110 @@ private fun MayaApp(
         memoryNotice = when (val result = conversationMemory.save(updatedMessages)) {
             MemoryWriteResult.Saved -> ""
             is MemoryWriteResult.Failed -> result.reason
+        }
+    }
+
+    fun sendMessage(input: String) {
+        val text = input.trim()
+        if (text.isEmpty() || requestPending) return
+
+        val updatedMessages = (messages + ConversationMessage(ConversationRole.USER, text))
+            .takeLast(MAX_CONVERSATION_MESSAGES)
+        messages = updatedMessages
+        persistConversation(updatedMessages)
+        draftMessage = ""
+        activeFeature = "Chat"
+        if (voiceEnabled) voiceEngine.setThinking()
+
+        if (selectedProvider == ProviderId.OFFLINE) {
+            val reply = offlineAssistant.reply(text, savedName)
+            messages = (updatedMessages + ConversationMessage(ConversationRole.ASSISTANT, reply))
+                .takeLast(MAX_CONVERSATION_MESSAGES)
+            persistConversation(messages)
+            if (voiceEnabled) voiceEngine.speak(reply)
+        } else {
+            requestPending = true
+            suppressNextVoiceResponse = false
+            providerNotice = ""
+            providerManager.completeAsync(selectedProvider, updatedMessages) { result ->
+                val activity = context.findMainActivity()
+                if (activity?.isFinishing == true || activity?.isDestroyed == true) return@completeAsync
+                requestPending = false
+                when (result) {
+                    is ProviderResult.Success -> {
+                        messages = (messages + ConversationMessage(
+                            ConversationRole.ASSISTANT,
+                            result.text,
+                        )).takeLast(MAX_CONVERSATION_MESSAGES)
+                        persistConversation(messages)
+                        providerNotice =
+                            "Received a successful response from ${result.provider.displayName}."
+                        if (
+                            voiceEnabled &&
+                            !suppressNextVoiceResponse &&
+                            activity?.isVoiceLifecycleActive == true
+                        ) {
+                            voiceEngine.speak(result.text)
+                        }
+                        suppressNextVoiceResponse = false
+                    }
+                    is ProviderResult.Failure -> {
+                        providerNotice = result.message
+                        if (voiceEnabled) {
+                            voiceEngine.setIdle("The request failed. Text chat is still available.")
+                        }
+                        suppressNextVoiceResponse = false
+                    }
+                }
+            }
+        }
+    }
+
+    fun startListening() {
+        if (!voiceEnabled) {
+            isSettingsOpen = true
+            return
+        }
+        showMicrophoneDisclosure = true
+    }
+
+    fun openMicrophoneSettings() {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null),
+            ),
+        )
+    }
+
+    DisposableEffect(voiceEngine) {
+        val voiceListener = object : VoiceEngineListener {
+            override fun onStatusChanged(status: VoiceEngineStatus) {
+                voiceStatus = status
+            }
+
+            override fun onRecognizedText(text: String) {
+                if (requestPending) {
+                    draftMessage = text
+                    voiceEngine.setError("A previous reply is still pending. Recognized text is ready in the chat field.")
+                } else {
+                    sendMessage(text)
+                }
+            }
+        }
+        voiceEngine.setListener(voiceListener)
+        if (voiceEnabled) voiceEngine.prepareSpeech()
+        onDispose { voiceEngine.setListener(null) }
+    }
+
+    val microphonePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        microphonePermissionDenied = !granted
+        if (granted) {
+            voiceEngine.startListening()
+        } else {
+            voiceEngine.setError("Microphone permission is required for voice input. Enable it in Android app settings.")
         }
     }
 
@@ -195,6 +340,7 @@ private fun MayaApp(
                         nameSaved = nameSaved,
                         memoryNotice = memoryNotice,
                         selectedProvider = selectedProvider,
+                        voiceEnabled = voiceEnabled,
                         model = modelDraft,
                         endpoint = endpointDraft,
                         apiKey = apiKeyDraft,
@@ -241,6 +387,16 @@ private fun MayaApp(
                                 providerNotice = "Stored API key could not be removed."
                             }
                         },
+                        onVoiceEnabledChange = { enabled ->
+                            voiceEnabled = enabled
+                            preferences.edit().putBoolean(VOICE_ENABLED_KEY, enabled).apply()
+                            if (enabled) {
+                                voiceEngine.prepareSpeech()
+                            } else {
+                                if (requestPending) suppressNextVoiceResponse = true
+                                voiceEngine.disable()
+                            }
+                        },
                         onNameChange = {
                             nameDraft = it
                             nameSaved = false
@@ -263,9 +419,27 @@ private fun MayaApp(
                     ) {
                         WelcomeBlock(name = savedName)
                         Spacer(Modifier.height(18.dp))
-                        AvatarPlaceholder()
+                        AvatarPlaceholder(voiceStatus, voiceEnabled)
                         Spacer(Modifier.height(16.dp))
-                        VoiceOrbPreview()
+                        VoiceOrbPreview(voiceStatus, voiceEnabled)
+                        Spacer(Modifier.height(12.dp))
+                        VoiceControls(
+                            voiceEnabled = voiceEnabled,
+                            voiceStatus = voiceStatus,
+                            requestPending = requestPending,
+                            microphonePermissionDenied = microphonePermissionDenied,
+                            onListen = ::startListening,
+                            onStop = {
+                                if (requestPending) suppressNextVoiceResponse = true
+                                voiceEngine.stop()
+                            },
+                            onOpenMicrophoneSettings = ::openMicrophoneSettings,
+                            onOpenVoiceSettings = {
+                                nameDraft = savedName
+                                nameSaved = false
+                                isSettingsOpen = true
+                            },
+                        )
                         Spacer(Modifier.height(18.dp))
                         FeatureGrid(
                             activeFeature = activeFeature,
@@ -280,7 +454,12 @@ private fun MayaApp(
                             },
                         )
                         Spacer(Modifier.height(12.dp))
-                        FeatureStatus(feature = activeFeature, provider = selectedProvider)
+                        FeatureStatus(
+                            feature = activeFeature,
+                            provider = selectedProvider,
+                            voiceEnabled = voiceEnabled,
+                            voiceStatus = voiceStatus,
+                        )
                         if (providerNotice.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
                             Text(
@@ -332,43 +511,7 @@ private fun MayaApp(
                         message = draftMessage,
                         isSending = requestPending,
                         onMessageChange = { draftMessage = it },
-                        onSend = {
-                            val text = draftMessage.trim()
-                            if (text.isNotEmpty() && !requestPending) {
-                                val updatedMessages = (messages + ConversationMessage(ConversationRole.USER, text))
-                                    .takeLast(MAX_CONVERSATION_MESSAGES)
-                                messages = updatedMessages
-                                persistConversation(updatedMessages)
-                                draftMessage = ""
-                                activeFeature = "Chat"
-                                if (selectedProvider == ProviderId.OFFLINE) {
-                                    messages = (updatedMessages + ConversationMessage(
-                                        ConversationRole.ASSISTANT,
-                                        offlineAssistant.reply(text, savedName),
-                                    )).takeLast(MAX_CONVERSATION_MESSAGES)
-                                    persistConversation(messages)
-                                } else {
-                                    requestPending = true
-                                    providerNotice = ""
-                                    providerManager.completeAsync(selectedProvider, updatedMessages) { result ->
-                                        if (isFinishing || isDestroyed) return@completeAsync
-                                        requestPending = false
-                                        when (result) {
-                                            is ProviderResult.Success -> {
-                                                messages = (messages + ConversationMessage(
-                                                    ConversationRole.ASSISTANT,
-                                                    result.text,
-                                                )).takeLast(MAX_CONVERSATION_MESSAGES)
-                                                persistConversation(messages)
-                                                providerNotice =
-                                                    "Received a successful response from ${result.provider.displayName}."
-                                            }
-                                            is ProviderResult.Failure -> providerNotice = result.message
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                        onSend = { sendMessage(draftMessage) },
                     )
                 }
             }
@@ -395,6 +538,39 @@ private fun MayaApp(
                     },
                     dismissButton = {
                         TextButton(onClick = { showClearMemoryDialog = false }) {
+                            Text("CANCEL")
+                        }
+                    },
+                )
+            }
+            if (showMicrophoneDisclosure) {
+                AlertDialog(
+                    onDismissRequest = { showMicrophoneDisclosure = false },
+                    title = { Text("Use microphone for this request?") },
+                    text = {
+                        Text(
+                            "MAYA listens only after you tap Listen. Android's speech-recognition service may process audio online, depending on your device and service. MAYA does not save raw audio. Recognized text is added to your encrypted conversation memory and may be sent to your selected AI provider.",
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                showMicrophoneDisclosure = false
+                                if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                                    PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    microphonePermissionDenied = false
+                                    voiceEngine.startListening()
+                                } else {
+                                    microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                        ) {
+                            Text("CONTINUE", color = NeonBlue)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showMicrophoneDisclosure = false }) {
                             Text("CANCEL")
                         }
                     },
@@ -471,7 +647,9 @@ private fun WelcomeBlock(name: String) {
 }
 
 @Composable
-private fun AvatarPlaceholder() {
+private fun AvatarPlaceholder(status: VoiceEngineStatus, voiceEnabled: Boolean) {
+    val activeVoiceState = status.state != VoiceEngineState.IDLE && voiceEnabled
+    val voiceAccent = if (activeVoiceState) NeonBlue else MutedText
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -557,6 +735,20 @@ private fun AvatarPlaceholder() {
             letterSpacing = 1.15.sp,
         )
         Text(
+            text = voiceStateLabel(status.state, voiceEnabled),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(end = 14.dp, top = 12.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DeepBackground.copy(alpha = 0.7f))
+                .border(1.dp, voiceAccent.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            color = voiceAccent,
+            fontSize = 8.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.7.sp,
+        )
+        Text(
             text = "Reserved for MAYA character art",
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -568,11 +760,17 @@ private fun AvatarPlaceholder() {
 }
 
 @Composable
-private fun VoiceOrbPreview() {
+private fun VoiceOrbPreview(status: VoiceEngineStatus, voiceEnabled: Boolean) {
+    val voiceActive = voiceEnabled && status.state in setOf(
+        VoiceEngineState.LISTENING,
+        VoiceEngineState.THINKING,
+        VoiceEngineState.SPEAKING,
+    )
+    val orbAccent = if (voiceActive) NeonBlue else SoftPurple
     val transition = rememberInfiniteTransition(label = "voice-orb")
     val pulse by transition.animateFloat(
         initialValue = 0.92f,
-        targetValue = 1.08f,
+        targetValue = if (status.state == VoiceEngineState.LISTENING && voiceEnabled) 1.14f else 1.04f,
         animationSpec = infiniteRepeatable(
             animation = tween(1100, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse,
@@ -602,7 +800,7 @@ private fun VoiceOrbPreview() {
                     .alpha(0.75f)
                     .background(
                         Brush.radialGradient(
-                            colors = listOf(NeonBlue.copy(alpha = 0.42f), Color(0xFF7464FF).copy(alpha = 0.1f), Color.Transparent),
+                            colors = listOf(orbAccent.copy(alpha = 0.42f), Color(0xFF7464FF).copy(alpha = 0.1f), Color.Transparent),
                         ),
                         CircleShape,
                     ),
@@ -613,7 +811,7 @@ private fun VoiceOrbPreview() {
                     .graphicsLayer { rotationZ = rotation },
             ) {
                 drawArc(
-                    brush = Brush.sweepGradient(listOf(NeonBlue, SoftPurple, Color.Transparent, NeonBlue)),
+                    brush = Brush.sweepGradient(listOf(orbAccent, SoftPurple, Color.Transparent, orbAccent)),
                     startAngle = -25f,
                     sweepAngle = 285f,
                     useCenter = false,
@@ -634,8 +832,14 @@ private fun VoiceOrbPreview() {
         }
         Spacer(Modifier.width(14.dp))
         Column {
-            Text("VOICE UI PREVIEW", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-            Text("Animated orb · microphone off", color = MutedText, fontSize = 11.sp)
+            Text(
+                if (voiceEnabled) "NATIVE VOICE ENGINE" else "VOICE ENGINE · OFF",
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+            )
+            Text(status.message, modifier = Modifier.widthIn(max = 210.dp), color = MutedText, fontSize = 10.sp)
             Spacer(Modifier.height(7.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 listOf(8.dp, 15.dp, 10.dp, 20.dp, 12.dp, 17.dp, 7.dp).forEachIndexed { index, barHeight ->
@@ -648,8 +852,69 @@ private fun VoiceOrbPreview() {
                     )
                 }
                 Spacer(Modifier.width(5.dp))
-                Text("NOT LISTENING", color = NeonBlue, fontSize = 8.sp, letterSpacing = 0.7.sp)
+                Text(
+                    voiceStateLabel(status.state, voiceEnabled),
+                    color = if (voiceActive) NeonBlue else MutedText,
+                    fontSize = 8.sp,
+                    letterSpacing = 0.7.sp,
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun VoiceControls(
+    voiceEnabled: Boolean,
+    voiceStatus: VoiceEngineStatus,
+    requestPending: Boolean,
+    microphonePermissionDenied: Boolean,
+    onListen: () -> Unit,
+    onStop: () -> Unit,
+    onOpenMicrophoneSettings: () -> Unit,
+    onOpenVoiceSettings: () -> Unit,
+) {
+    val canStop = voiceStatus.state in setOf(
+        VoiceEngineState.LISTENING,
+        VoiceEngineState.THINKING,
+        VoiceEngineState.SPEAKING,
+    )
+    val canStart = voiceEnabled && !requestPending && voiceStatus.state !in setOf(
+        VoiceEngineState.LISTENING,
+        VoiceEngineState.THINKING,
+        VoiceEngineState.SPEAKING,
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Button(
+            onClick = if (voiceEnabled) onListen else onOpenVoiceSettings,
+            modifier = Modifier.weight(1f),
+            enabled = !voiceEnabled || canStart,
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(
+            containerColor = NeonBlue,
+            contentColor = Color(0xFF07111A),
+            ),
+        ) {
+            Text(if (voiceEnabled) "LISTEN" else "TURN ON VOICE", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        }
+        OutlinedButton(
+            onClick = onStop,
+            modifier = Modifier.weight(1f),
+            enabled = canStop,
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Text("STOP", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+    if (microphonePermissionDenied) {
+        TextButton(
+            onClick = onOpenMicrophoneSettings,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("OPEN MICROPHONE PERMISSION SETTINGS", color = NeonBlue, fontSize = 10.sp)
         }
     }
 }
@@ -731,9 +996,18 @@ private fun FeatureButton(
 }
 
 @Composable
-private fun FeatureStatus(feature: String, provider: ProviderId) {
+private fun FeatureStatus(
+    feature: String,
+    provider: ProviderId,
+    voiceEnabled: Boolean,
+    voiceStatus: VoiceEngineStatus,
+) {
     val description = when (feature) {
-        "Voice" -> "Voice is a visual preview. The microphone is not active."
+        "Voice" -> if (voiceEnabled) {
+            "${voiceStatus.message} Tap Listen to start one-shot recognition; no always-on wake-word service is running."
+        } else {
+            "Voice is off. Enable it in Settings; the microphone is used only after you tap Listen."
+        }
         "Memory" -> "Conversation history is stored encrypted on this device and can be cleared in Settings."
         "Vision" -> "Vision is a placeholder. The camera is not active."
         "Search" -> "Search is a visual preview; no web search is connected."
@@ -819,6 +1093,7 @@ private fun SettingsScreen(
     nameSaved: Boolean,
     memoryNotice: String,
     selectedProvider: ProviderId,
+    voiceEnabled: Boolean,
     model: String,
     endpoint: String,
     apiKey: String,
@@ -828,6 +1103,7 @@ private fun SettingsScreen(
     onSave: () -> Unit,
     onClearMemory: () -> Unit,
     onSelectProvider: (ProviderId) -> Unit,
+    onVoiceEnabledChange: (Boolean) -> Unit,
     onModelChange: (String) -> Unit,
     onEndpointChange: (String) -> Unit,
     onApiKeyChange: (String) -> Unit,
@@ -867,6 +1143,32 @@ private fun SettingsScreen(
         if (nameSaved) {
             Text("Saved on this device.", color = NeonBlue, fontSize = 12.sp)
         }
+        Spacer(Modifier.height(4.dp))
+        Text("Voice engine", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Panel)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(if (voiceEnabled) "Voice ON" else "Voice OFF", color = Color.White, fontSize = 14.sp)
+                Text(
+                    "Voice input and spoken replies",
+                    color = MutedText,
+                    fontSize = 11.sp,
+                )
+            }
+            Switch(checked = voiceEnabled, onCheckedChange = onVoiceEnabledChange)
+        }
+        Text(
+            "Voice input starts only when you tap Listen and grant microphone permission. Android speech recognition may process audio online; language detection for Hindi, English and Hinglish depends on the installed service (Android 14+ is asked to auto-detect). MAYA does not store raw audio. Speech output uses on-device voices only, preferring Hindi and a voice identified as female when available.",
+            color = MutedText,
+            fontSize = 12.sp,
+        )
         Spacer(Modifier.height(4.dp))
         Text("AI provider", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
         Text(
@@ -980,7 +1282,7 @@ private fun SettingsScreen(
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            "Voice output, camera, web search and phone actions are not connected in this preview.",
+            "Camera, web search and phone actions are not connected. Hey Maya wake-word detection is not implemented; no background microphone service runs.",
             color = MutedText,
             fontSize = 12.sp,
         )
@@ -1000,5 +1302,25 @@ private fun mayaColorScheme(): ColorScheme = darkColorScheme(
     onSurfaceVariant = MutedText,
     outline = Color(0xFF514D70),
 )
+
+private fun voiceStateLabel(state: VoiceEngineState, voiceEnabled: Boolean): String {
+    if (!voiceEnabled) return "VOICE OFF"
+    return when (state) {
+        VoiceEngineState.IDLE -> "READY"
+        VoiceEngineState.LISTENING -> "LISTENING"
+        VoiceEngineState.THINKING -> "THINKING"
+        VoiceEngineState.SPEAKING -> "SPEAKING"
+        VoiceEngineState.ERROR -> "VOICE ISSUE"
+    }
+}
+
+private fun Context.findMainActivity(): MainActivity? {
+    var candidate = this
+    while (candidate is ContextWrapper) {
+        if (candidate is MainActivity) return candidate
+        candidate = candidate.baseContext
+    }
+    return candidate as? MainActivity
+}
 
 private data class Feature(val label: String, val mark: String)
