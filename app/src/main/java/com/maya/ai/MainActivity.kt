@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -69,6 +69,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.maya.ai.assistant.ConversationMemory
+import com.maya.ai.assistant.ConversationMessage
+import com.maya.ai.assistant.ConversationRole
+import com.maya.ai.assistant.EncryptedConversationMemory
+import com.maya.ai.assistant.MemoryLoadResult
+import com.maya.ai.assistant.MemoryWriteResult
+import com.maya.ai.assistant.OfflineAssistantProvider
 
 private const val PREFERENCES_NAME = "maya_preferences"
 private const val PREFERRED_NAME_KEY = "preferred_name"
@@ -84,14 +91,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val preferences = getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+        val conversationMemory = EncryptedConversationMemory(applicationContext)
         setContent {
-            MayaApp(preferences)
+            MayaApp(preferences, conversationMemory)
         }
     }
 }
 
 @Composable
-private fun MayaApp(preferences: SharedPreferences) {
+private fun MayaApp(
+    preferences: SharedPreferences,
+    conversationMemory: ConversationMemory,
+) {
     var savedName by remember {
         mutableStateOf(preferences.getString(PREFERRED_NAME_KEY, "").orEmpty())
     }
@@ -99,8 +110,16 @@ private fun MayaApp(preferences: SharedPreferences) {
     var isSettingsOpen by remember { mutableStateOf(false) }
     var activeFeature by remember { mutableStateOf("Chat") }
     var draftMessage by remember { mutableStateOf("") }
-    var messages by remember { mutableStateOf(emptyList<ChatMessage>()) }
+    val initialMemory = remember { conversationMemory.load() }
+    var messages by remember {
+        mutableStateOf((initialMemory as? MemoryLoadResult.Loaded)?.messages.orEmpty())
+    }
+    var memoryNotice by remember {
+        mutableStateOf((initialMemory as? MemoryLoadResult.Failed)?.reason.orEmpty())
+    }
     var nameSaved by remember { mutableStateOf(false) }
+    var showClearMemoryDialog by remember { mutableStateOf(false) }
+    val offlineAssistant = remember { OfflineAssistantProvider() }
 
     MaterialTheme(colorScheme = mayaColorScheme()) {
         Box(
@@ -134,6 +153,7 @@ private fun MayaApp(preferences: SharedPreferences) {
                         modifier = Modifier.weight(1f),
                         name = nameDraft,
                         nameSaved = nameSaved,
+                        memoryNotice = memoryNotice,
                         onNameChange = {
                             nameDraft = it
                             nameSaved = false
@@ -145,6 +165,7 @@ private fun MayaApp(preferences: SharedPreferences) {
                             nameDraft = normalizedName
                             nameSaved = true
                         },
+                        onClearMemory = { showClearMemoryDialog = true },
                     )
                 } else {
                     Column(
@@ -173,6 +194,20 @@ private fun MayaApp(preferences: SharedPreferences) {
                         )
                         Spacer(Modifier.height(12.dp))
                         FeatureStatus(feature = activeFeature)
+                        if (memoryNotice.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = memoryNotice,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color(0xFF3A2536))
+                                    .padding(horizontal = 13.dp, vertical = 10.dp),
+                                color = Color(0xFFFFC4D0),
+                                fontSize = 11.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                         if (messages.isNotEmpty()) {
                             Spacer(Modifier.height(14.dp))
                             messages.takeLast(4).forEach { message ->
@@ -189,18 +224,50 @@ private fun MayaApp(preferences: SharedPreferences) {
                             val text = draftMessage.trim()
                             if (text.isNotEmpty()) {
                                 messages = (messages + listOf(
-                                    ChatMessage(text = text, fromUser = true),
-                                    ChatMessage(
-                                        text = "This is a UI preview; no AI service is connected yet.",
-                                        fromUser = false,
+                                    ConversationMessage(ConversationRole.USER, text),
+                                    ConversationMessage(
+                                        ConversationRole.ASSISTANT,
+                                        offlineAssistant.reply(text, savedName),
                                     ),
-                                )).takeLast(12)
+                                )).takeLast(100)
+                                memoryNotice = when (val result = conversationMemory.save(messages)) {
+                                    MemoryWriteResult.Saved -> ""
+                                    is MemoryWriteResult.Failed -> result.reason
+                                }
                                 draftMessage = ""
                                 activeFeature = "Chat"
                             }
                         },
                     )
                 }
+            }
+            if (showClearMemoryDialog) {
+                AlertDialog(
+                    onDismissRequest = { showClearMemoryDialog = false },
+                    title = { Text("Clear saved conversation?") },
+                    text = { Text("This permanently removes the encrypted conversation history from this device.") },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                memoryNotice = when (val result = conversationMemory.clear()) {
+                                    MemoryWriteResult.Saved -> {
+                                        messages = emptyList()
+                                        "Saved conversation cleared."
+                                    }
+                                    is MemoryWriteResult.Failed -> result.reason
+                                }
+                                showClearMemoryDialog = false
+                            },
+                        ) {
+                            Text("CLEAR", color = Color(0xFFFF8FA3))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showClearMemoryDialog = false }) {
+                            Text("CANCEL")
+                        }
+                    },
+                )
             }
         }
     }
@@ -228,7 +295,7 @@ private fun AppHeader(
                 letterSpacing = 1.1.sp,
             )
             Text(
-                text = if (isSettingsOpen) "PERSONALIZE YOUR DASHBOARD" else "ASSISTANT UI PREVIEW",
+                text = if (isSettingsOpen) "PERSONALIZE YOUR DASHBOARD" else "OFFLINE BASIC MODE",
                 color = MutedText,
                 fontSize = 9.sp,
                 letterSpacing = 1.25.sp,
@@ -536,10 +603,10 @@ private fun FeatureButton(
 private fun FeatureStatus(feature: String) {
     val description = when (feature) {
         "Voice" -> "Voice is a visual preview. The microphone is not active."
-        "Memory" -> "Memory tools are not connected; only your preferred name is saved locally."
+        "Memory" -> "Conversation history is stored encrypted on this device and can be cleared in Settings."
         "Vision" -> "Vision is a placeholder. The camera is not active."
         "Search" -> "Search is a visual preview; no web search is connected."
-        else -> "Chat is a UI preview; responses are not powered by an AI service."
+        else -> "Offline basic replies are local and scripted; no AI service is connected."
     }
     Text(
         text = description,
@@ -555,17 +622,17 @@ private fun FeatureStatus(feature: String) {
 }
 
 @Composable
-private fun ChatBubble(message: ChatMessage) {
+private fun ChatBubble(message: ConversationMessage) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start,
+        horizontalArrangement = if (message.role == ConversationRole.USER) Arrangement.End else Arrangement.Start,
     ) {
         Text(
-            text = message.text,
+            text = message.content,
             modifier = Modifier
                 .widthIn(max = 300.dp)
                 .clip(RoundedCornerShape(16.dp))
-                .background(if (message.fromUser) Color(0xFF303064) else PanelRaised)
+                .background(if (message.role == ConversationRole.USER) Color(0xFF303064) else PanelRaised)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             color = Color.White,
             fontSize = 12.sp,
@@ -612,8 +679,10 @@ private fun SettingsScreen(
     modifier: Modifier,
     name: String,
     nameSaved: Boolean,
+    memoryNotice: String,
     onNameChange: (String) -> Unit,
     onSave: () -> Unit,
+    onClearMemory: () -> Unit,
 ) {
     Column(
         modifier = modifier
@@ -648,6 +717,21 @@ private fun SettingsScreen(
         if (nameSaved) {
             Text("Saved on this device.", color = NeonBlue, fontSize = 12.sp)
         }
+        Text(
+            "Conversation memory is encrypted locally with Android Keystore.",
+            color = MutedText,
+            fontSize = 12.sp,
+        )
+        OutlinedButton(
+            onClick = onClearMemory,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Text("CLEAR SAVED CONVERSATION", color = Color(0xFFFF8FA3), fontSize = 11.sp)
+        }
+        if (memoryNotice.isNotEmpty()) {
+            Text(memoryNotice, color = MutedText, fontSize = 12.sp)
+        }
         Spacer(Modifier.height(10.dp))
         Text(
             "Assistant, voice, vision and search services are not connected in this preview.",
@@ -672,5 +756,3 @@ private fun mayaColorScheme(): ColorScheme = darkColorScheme(
 )
 
 private data class Feature(val label: String, val mark: String)
-
-private data class ChatMessage(val text: String, val fromUser: Boolean)
